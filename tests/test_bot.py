@@ -20,6 +20,10 @@ def query_update(uid,data):
     u=update(uid);u.callback_query=SimpleNamespace(from_user=person(uid,"two"),data=data,message=message(),answer=AsyncMock(),edit_message_reply_markup=AsyncMock());return u
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.original_exchange=bot.can_exchange;bot.can_exchange=AsyncMock(return_value=True)
+    async def asyncTearDown(self):
+        bot.can_exchange=self.original_exchange
     async def test_support_reply(self):
         c=context();u=update(2,"Помогите")
         await bot.support(u,c)
@@ -44,6 +48,20 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@one и @two",calls[1].kwargs["text"])
         self.assertIn("https://t.me/one",u.callback_query.message.reply_text.call_args.args[0])
         before=len(calls);await bot.meet_response(u,c);self.assertEqual(len(c.bot.send_message.call_args_list),before)
+    async def test_banned_cannot_exchange(self):
+        bot.can_exchange=AsyncMock(return_value=False)
+        c=context();u=query_update(2,"a:"+create_invite(1,2,bot.TOKEN))
+        await bot.meet_response(u,c)
+        c.bot.send_message.assert_not_called()
+    async def test_report_admin_guard_and_confirm(self):
+        c=context();rid="00000000-0000-4000-8000-000000000001"
+        u=query_update(2,"rep:banned_permanent:"+rid)
+        await bot.moderate_report(u,c);u.callback_query.answer.assert_awaited()
+        c.bot.send_message.assert_not_called()
+        u=query_update(bot.ADMIN_ID,"rep:banned_permanent:"+rid)
+        await bot.moderate_report(u,c)
+        self.assertIn("Подтвердить",u.callback_query.message.reply_text.call_args.args[0])
+        c.bot.send_message.assert_not_called()
     async def test_other_recipient(self):
         c=context();u=query_update(3,"a:"+create_invite(1,2,bot.TOKEN))
         await bot.meet_response(u,c);c.bot.send_message.assert_not_called()

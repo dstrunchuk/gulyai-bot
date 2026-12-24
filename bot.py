@@ -104,7 +104,7 @@ async def admin_panel(update,context):
     await update.message.reply_text("⚙️ Админка Gulyai",reply_markup=InlineKeyboardMarkup([
         [InlineKeyboardButton("📊 Анкеты",callback_data="admin_count")],
         [InlineKeyboardButton("Рассылка всем",callback_data="admin_broadcast"),InlineKeyboardButton("Только действующим",callback_data="admin_broadcast_active")],
-        [InlineKeyboardButton("Сообщение по ID",callback_data="admin_direct")]]))
+        [InlineKeyboardButton("Сообщение по ID",callback_data="admin_direct"),InlineKeyboardButton("⚠️ Жалобы",callback_data="admin_reports")]]))
 
 async def admin_action(update,context):
     q=update.callback_query;await q.answer()
@@ -121,6 +121,8 @@ async def admin_action(update,context):
         context.user_data["broadcast_active"]=active
         audience="действующим анкетам" if active else "всем существующим анкетам"
         await q.message.reply_text(f"Рассылка {audience}. Напиши текст. Перед отправкой покажу подтверждение.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена",callback_data="cancel_broadcast")]]))
+    elif q.data=="admin_reports":
+        await pending_reports(q,context)
     elif q.data=="admin_direct":
         context.user_data.clear();context.user_data["mode"]="direct"
         await q.message.reply_text("Напиши ID::сообщение. Либо ответь на пересланное сообщение пользователя.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена",callback_data="cancel_direct")]]))
@@ -192,6 +194,29 @@ def contact_button(user):
         return InlineKeyboardMarkup([[InlineKeyboardButton("Открыть чат",url=f"https://t.me/{user.username}")]])
     return InlineKeyboardMarkup([[InlineKeyboardButton("Открыть профиль",url=f"tg://user?id={user.id}")]])
 
+async def can_exchange(sender,recipient):
+    """Re-check privacy/moderation at acceptance (including already-issued invitations)."""
+    url,headers=db_access()
+    ids=f"({int(sender)},{int(recipient)})"
+    async with httpx.AsyncClient(headers=headers,timeout=12) as client:
+        res=await client.get(url+"users",params={"select":"chat_id","chat_id":"in."+ids})
+        res.raise_for_status()
+        if len({str(row["chat_id"]) for row in res.json()})!=2:return False
+        for table,params in (
+            ("gulyai_moderation",{"select":"chat_id,permanent,blocked_until","chat_id":"in."+ids}),
+            ("gulyai_blocks",{"select":"owner,target","owner":"in."+ids,"target":"in."+ids})
+        ):
+            res=await client.get(url+table,params=params)
+            if res.status_code==404 and res.json().get("code") in ("PGRST205","42P01"):continue
+            res.raise_for_status()
+            if table=="gulyai_blocks" and res.json():return False
+            if table=="gulyai_moderation":
+                for row in res.json():
+                    if row.get("permanent"):return False
+                    until=row.get("blocked_until")
+                    if until and datetime.fromisoformat(until.replace("Z","+00:00"))>datetime.now(timezone.utc):return False
+    return True
+
 # ponytail: dedup in memory and remove buttons; durable invitation records require separate DB migration.
 processed={}
 async def meet_response(update,context):
@@ -212,6 +237,8 @@ async def meet_response(update,context):
     await q.answer()
     try:
         if action=="a":
+            if not await can_exchange(sender,q.from_user.id):
+                await q.message.reply_text("Приглашение больше недоступно.");return
             initiator=await context.bot.get_chat(sender)
             responder=q.from_user
             if not initiator.username or not responder.username:
@@ -233,6 +260,75 @@ async def meet_response(update,context):
         log.warning("Ошибка обработки приглашения")
         await q.message.reply_text("Не удалось завершить действие. Обратись в поддержку.")
 
+def report_buttons(rid):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Предупредить",callback_data="rep:warned:"+rid),InlineKeyboardButton("Отклонить",callback_data="rep:dismissed:"+rid)],[InlineKeyboardButton("Блок на 7 дней",callback_data="rep:banned_7d:"+rid),InlineKeyboardButton("Навсегда",callback_data="rep:banned_permanent:"+rid)]])
+
+async def pending_reports(q,context):
+    url,headers=db_access()
+    try:
+        async with httpx.AsyncClient(headers=headers,timeout=15) as client:
+            result=await client.get(url+"gulyai_reports",params={"status":"eq.pending","select":"id,reporter,target,reason,detail","order":"created_at.asc","limit":10})
+            result.raise_for_status();rows=result.json()
+        if not rows:await q.message.reply_text("Нет новых жалоб.");return
+        for row in rows:
+            await q.message.reply_text(f"⚠️ Жалоба\nID: {row['id']}\nОт: {row['reporter']}\nНа: {row['target']}\nПричина: {row['reason']}\n{row.get('detail') or 'Без комментария'}",reply_markup=report_buttons(str(row["id"])))
+        if len(rows)==10:await q.message.reply_text("Показаны первые 10. После рассмотрения открой список снова.")
+    except Exception:await q.message.reply_text("Не удалось загрузить жалобы. Проверь настройки Supabase.")
+
+async def moderate_report(update,context):
+    q=update.callback_query
+    if not admin(update):await q.answer("Нет доступа",show_alert=True);return
+    parts=q.data.split(":",2)
+    if len(parts)!=3:return
+    prefix,decision,rid=parts
+    if decision not in ("dismissed","warned","banned_7d","banned_permanent") or not re.fullmatch(r"[0-9a-fA-F-]{36}",rid):
+        await q.answer("Некорректное решение",show_alert=True);return
+    # Administrator explicitly chooses sanctions; permanent requires an extra confirmation.
+    if decision=="banned_permanent" and prefix=="rep":
+        await q.answer();await q.message.reply_text("Подтвердить постоянную блокировку?",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Подтвердить",callback_data="conf:"+decision+":"+rid),InlineKeyboardButton("Отмена",callback_data="rep_cancel")]]));return
+    await q.answer()
+    url,headers=db_access()
+    try:
+        async with httpx.AsyncClient(headers=headers,timeout=15) as client:
+            res=await client.post(url+"rpc/gulyai_decide_report",json={"p_id":rid,"p_decision":decision,"p_admin":str(ADMIN_ID)})
+            res.raise_for_status();result=res.json()
+        if not result.get("ok"):await q.message.reply_text("Жалоба уже рассмотрена.");return
+        labels={"dismissed":"Отклонена","warned":"Предупреждение","banned_7d":"Блокировка на 7 дней","banned_permanent":"Блокировка без срока"}
+        await q.message.reply_text("Решение сохранено: "+labels[decision])
+        try:await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:pass
+        if decision!="dismissed":
+            try:await context.bot.send_message(chat_id=int(result["target"]),text="Администратор рассмотрел жалобу на твоё поведение. Решение: "+labels[decision]+". Если не согласен(-на), напиши в поддержку.")
+            except Exception:pass
+        try:await context.bot.send_message(chat_id=int(result["reporter"]),text="Твоя жалоба рассмотрена администратором. Спасибо за обратную связь.")
+        except Exception:pass
+    except Exception:await q.message.reply_text("Решение не подтверждено. Проверь список жалоб перед повтором.")
+
+async def unban(update,context):
+    if not admin(update):return
+    if len(context.args)!=1 or not context.args[0].isdigit():
+        await update.message.reply_text("Формат: /unban ID_пользователя");return
+    uid=context.args[0]
+    await update.message.reply_text(f"Снять блокировку с ID {uid}?",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Подтвердить",callback_data="unban:"+uid),InlineKeyboardButton("Отмена",callback_data="unban:cancel")]]))
+
+async def confirm_unban(update,context):
+    q=update.callback_query
+    if not admin(update):await q.answer("Нет доступа",show_alert=True);return
+    await q.answer()
+    uid=q.data.split(":",1)[1]
+    if uid=="cancel":await q.message.reply_text("Отменено.");return
+    if not uid.isdigit():return
+    url,headers=db_access()
+    try:
+        async with httpx.AsyncClient(headers=headers,timeout=15) as client:
+            res=await client.patch(url+"gulyai_moderation",params={"chat_id":"eq."+uid},json={"permanent":False,"blocked_until":None},headers={"Prefer":"return=representation"})
+            res.raise_for_status()
+        if not res.json():await q.message.reply_text("Блокировка не найдена.");return
+        await q.message.reply_text("Блокировка снята. История жалоб сохранена.")
+        try:await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:pass
+    except Exception:await q.message.reply_text("Не удалось снять блокировку.")
+
 async def old_invite(update,context):
     await update.callback_query.answer("Это старое приглашение. Создай новое в Gulyai.",show_alert=True)
 
@@ -241,11 +337,15 @@ def create_bot():
     app.add_handler(CommandHandler("start",start))
     app.add_handler(CommandHandler("form",form))
     app.add_handler(CommandHandler("admin",admin_panel))
+    app.add_handler(CommandHandler("unban",unban))
     app.add_handler(CallbackQueryHandler(continue_warning,pattern="^continue_warning$"))
     app.add_handler(CallbackQueryHandler(admin_action,pattern="^admin_"))
     app.add_handler(CallbackQueryHandler(confirm_admin,pattern="^(confirm_broadcast|cancel_broadcast|cancel_direct)$"))
     app.add_handler(CallbackQueryHandler(meet_response,pattern="^[ad]:"))
     app.add_handler(CallbackQueryHandler(old_invite,pattern="^(agree_|decline_)"))
+    app.add_handler(CallbackQueryHandler(moderate_report,pattern="^(rep|conf):"))
+    app.add_handler(CallbackQueryHandler(confirm_unban,pattern="^unban:"))
+    app.add_handler(CallbackQueryHandler(lambda update,context: update.callback_query.answer("Отменено"),pattern="^rep_cancel$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID),admin_text))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.User(ADMIN_ID) & filters.ChatType.PRIVATE,support))
     return app
