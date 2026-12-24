@@ -1,361 +1,243 @@
-import os
-import json
-import logging
-import requests
-import httpx
-from postgrest import PostgrestClient
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    WebAppInfo,
-    ReplyKeyboardMarkup,
-    KeyboardButton,
-)
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    CallbackQueryHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
-)
-from dotenv import load_dotenv
-from fastapi import BackgroundTasks
-from fastapi import FastAPI, Request
 import asyncio
+from contextlib import asynccontextmanager
+import hashlib
+import hmac
+import logging
+import os
+import re
+import time
+from datetime import datetime, timezone, timedelta
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo
+from telegram.ext import ApplicationBuilder, CommandHandler, CallbackQueryHandler, MessageHandler, filters
+from invite_sign import verify_invite
 
 load_dotenv()
-
-TOKEN = os.getenv("TOKEN")
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_ANON_KEY")
-WEBAPP_URL = "https://gulyai-webapp.vercel.app"
-ADMIN_ID = 987664835
-
-db = PostgrestClient(f"{SUPABASE_URL}/rest/v1")
-db.session.headers["apikey"] = SUPABASE_KEY
-db.session.headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
-
+TOKEN=os.getenv("TOKEN") or os.getenv("TELEGRAM_TOKEN") or ""
+WEBAPP_URL=os.getenv("WEBAPP_URL","https://gulyai-webapp.vercel.app").rstrip("/")
+ADMIN_ID=int(os.getenv("ADMIN_ID","987664835"))
+log=logging.getLogger("gulyai")
 logging.basicConfig(level=logging.INFO)
+# Prevent httpx logging Telegram URLs (which contain the token).
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+class RedactToken(logging.Filter):
+    def filter(self,record):
+        if TOKEN and isinstance(record.args,tuple):
+            record.args=tuple(value.replace(TOKEN,"[redacted]") if isinstance(value,str) else value for value in record.args)
+        return True
+logging.getLogger("uvicorn.access").addFilter(RedactToken())
+bot_app=None
 
-if os.getenv("RUN_ENV") != "production":
-    print("Бот работает только на Railway. Запуск остановлен.")
-    exit()
+def admin(update):
+    return update.effective_user.id==ADMIN_ID and update.effective_chat.type=="private"
 
-# /start
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+def open_app(label="🌿 Гулять"):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label,web_app=WebAppInfo(url=WEBAPP_URL))]])
 
-    # Только первый вызов стартуем
+def event(name,uid,**fields):
+    digest=hmac.new(TOKEN.encode(),f"analytics:{uid}".encode(),hashlib.sha256).hexdigest()[:16]
+    log.info("event=%s user=%s %s",name,digest," ".join(f"{k}={v}" for k,v in fields.items()))
 
-    intro = (
-        "💬 Найти настоящее общение стало сложно.\n"
-        "Тиндер и другие — это про свидания и свайпы. А что если хочется просто погулять и поговорить с кем-то рядом?\n\n"
-        "👣 Как работает Gulyai:\n\n"
-        "1️⃣ Нажми «Гулять» — откроется веб-приложение.\n"
-        "2️⃣ Заполни анкету — укажи имя, интересы, район.\n"
-        "3️⃣ Перейди в список людей рядом — увидишь, кто онлайн и может присоединиться."
-    )
-
+async def start(update,context):
+    source=context.args[0] if context.args and re.fullmatch(r"[A-Za-z0-9_-]{1,64}",context.args[0]) else "direct"
+    event("start",update.effective_user.id,source=source)
     await update.message.reply_text(
-        intro,
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("➡️ Далее", callback_data="continue_warning")]
-        ])
-    )
+        "Привет! Это Gulyai 👣\n\n"
+        "Прогулка, кофе, пробежка или компания для прогулки с собакой. Найди людей рядом, выбери занятие и предложи встречу.\n\n"
+        "Только 18+. Встречайся в людных местах и не сообщай незнакомцам домашний адрес.",
+        reply_markup=open_app())
 
-# Предупреждение
-async def handle_continue_warning(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
+async def form(update,context):
+    await update.message.reply_text("Открой свой профиль и заполни или обнови анкету.",reply_markup=open_app("Мой профиль"))
 
-    await query.message.reply_text(
-    "⚠️ Внимание!\n\n"
-    "Не выключайте уведомления!\n\n"
-    "Не встречайтесь на незнакомых улицах!\n"
-    "Гуляйте в более людных местах.",
-    parse_mode="Markdown",
-    reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton("Гулять", web_app=WebAppInfo(url=WEBAPP_URL))]
-    ])
-)
+async def continue_warning(update,context):
+    q=update.callback_query;await q.answer()
+    await q.message.reply_text("Гуляй в людных местах и делись контактом только по взаимному согласию.",reply_markup=open_app())
 
-# /form
-async def form(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "📝 Хочешь снова заполнить анкету?",
-        reply_markup=ReplyKeyboardMarkup(
-            [[KeyboardButton("📝 Заполнить анкету", web_app=WebAppInfo(url=WEBAPP_URL))]],
-            resize_keyboard=True
-        )
-    )
+async def profile_ids():
+    """Page through existing Supabase users; credentials stay on Railway."""
+    url=os.environ["SUPABASE_URL"].rstrip("/")+"/rest/v1/users"
+    key=os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABASE_ANON_KEY"]
+    ids=[]
+    cutoff=datetime.now(timezone.utc)-timedelta(days=30)
+    active=f"(created_at.gte.{cutoff.isoformat()},last_online_date.gte.{cutoff.date().isoformat()})"
+    async with httpx.AsyncClient(headers={"apikey":key,"Authorization":"Bearer "+key},timeout=20) as client:
+        for offset in range(0,100000,500):
+            res=await client.get(url,params={"select":"chat_id","or":active,"order":"chat_id.asc","offset":offset,"limit":500})
+            res.raise_for_status()
+            rows=res.json()
+            ids.extend(str(row["chat_id"]) for row in rows)
+            if len(rows)<500:break
+    return list(dict.fromkeys(ids))
 
-# Обработка анкеты
-async def handle_webapp(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def admin_panel(update,context):
+    if not admin(update):return
+    context.user_data.clear()
+    await update.message.reply_text("⚙️ Админка Gulyai",reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton("Рассылка",callback_data="admin_broadcast"),InlineKeyboardButton("Анкеты",callback_data="admin_count")],
+        [InlineKeyboardButton("Сообщение по ID",callback_data="admin_direct")]]))
+
+async def admin_action(update,context):
+    q=update.callback_query;await q.answer()
+    if not admin(update):return
+    if q.data=="admin_count":
+        try: await q.message.reply_text(f"Действующих анкет: {len(await profile_ids())}")
+        except Exception: await q.message.reply_text("Не удалось получить статистику.")
+    elif q.data=="admin_broadcast":
+        context.user_data.clear();context.user_data["mode"]="broadcast"
+        await q.message.reply_text("Напиши текст рассылки. Перед отправкой покажу подтверждение.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена",callback_data="cancel_broadcast")]]))
+    elif q.data=="admin_direct":
+        context.user_data.clear();context.user_data["mode"]="direct"
+        await q.message.reply_text("Напиши ID::сообщение. Либо ответь на пересланное сообщение пользователя.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена",callback_data="cancel_direct")]]))
+
+async def send_direct(update,context,uid,text):
     try:
-        data = json.loads(update.message.web_app_data.data)
-        name = data.get("name", "—")
-        address = data.get("address", "—")
+        await context.bot.send_message(chat_id=int(uid),text=text)
+        await update.message.reply_text("✅ Личное сообщение отправлено.")
+    except Exception:
+        await update.message.reply_text("Не удалось отправить. Возможно, пользователь остановил бота.")
 
-        text = (
-            f"📬 Анкета получена!\n\n"
-            f"Имя: {name}\n"
-            f"Адрес: {address}"
-        )
+async def admin_text(update,context):
+    if not admin(update):return
+    msg=update.message;text=msg.text or ""
+    replied=msg.reply_to_message
+    if replied and replied.from_user and replied.from_user.id==context.bot.id:
+        match=re.match(r"^Запрос Gulyai\nID: (\d+)\n",replied.text or "")
+        if match:
+            # Trust only our own bot message in the admin's private chat.
+            await send_direct(update,context,match.group(1),text)
+            return
+    mode=context.user_data.get("mode")
+    if mode=="direct":
+        match=re.fullmatch(r"\s*(\d+)\s*::\s*(.+)",text,re.S)
+        if not match:
+            await msg.reply_text("Формат: ID::Текст")
+            return
+        context.user_data.clear()
+        await send_direct(update,context,match.group(1),match.group(2))
+    elif mode=="broadcast":
+        if len(text)>3900:
+            await msg.reply_text("Сократи текст рассылки.");return
+        context.user_data.clear();context.user_data["pending_broadcast"]=text
+        await msg.reply_text("Подтверди рассылку всем пользователям:\n\n"+text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отправить",callback_data="confirm_broadcast"),InlineKeyboardButton("Отмена",callback_data="cancel_broadcast")]]))
 
-        await update.message.reply_text(text)
-    except Exception as e:
-        logging.error(f"❌ Ошибка анкеты: {e}")
-        await update.message.reply_text("Ошибка при обработке анкеты.")
-
-# Админка
-async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-
-    await update.message.reply_text(
-        "⚙️ Админка:",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📨 Рассылка", callback_data="admin_broadcast")],
-            [InlineKeyboardButton("📊 Кол-во анкет", callback_data="admin_count")],
-            [InlineKeyboardButton("✉️ Сообщение по ID", callback_data="admin_direct")]
-        ])
-    )
-
-# Обработка админ-кнопок
-async def handle_admin_actions(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    if query.data == "admin_broadcast":
-        context.user_data["awaiting_broadcast"] = True
-        context.user_data["pending_text"] = None
-
-        await query.message.reply_text(
-            "✍️ Напиши текст рассылки.\n\nЕсли передумал — нажми «Отмена»:",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("❌ Отмена", callback_data="cancel_broadcast")]
-            ])
-        )
-
-    elif query.data == "admin_count":
-        try:
-            users = await db.from_("users").select("chat_id").execute()
-            count = len(users.data)
-            await query.message.reply_text(f"📊 В базе сейчас {count} анкет.")
-        except Exception as e:
-            await query.message.reply_text(f"Ошибка при получении анкет: {e}")
-
-    elif query.data == "admin_direct":
-        context.user_data["awaiting_direct"] = True
-        context.user_data["pending_direct"] = None
-
-        await query.message.reply_text(
-            "✍️ Введите сообщение в формате:\n1476116533::Привет!\n\nЭто отправит сообщение по chat_id.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("❌ Отмена", callback_data="cancel_direct")]
-            ])
-        )
-
-# Подтверждение рассылки
-async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if context.user_data.get("awaiting_direct") and update.effective_user.id == ADMIN_ID:
-        context.user_data["awaiting_direct"] = False
-        try:
-            raw = update.message.text
-            chat_id_str, text = raw.split("::", 1)
-            chat_id = int(chat_id_str.strip())
-
-            await context.bot.send_message(chat_id=chat_id, text=text.strip())
-            await update.message.reply_text("✅ Сообщение отправлено.")
-        except Exception as e:
-            await update.message.reply_text(f"❌ Ошибка: {e}")
-        return
-    
-    if context.user_data.get("awaiting_broadcast") and update.effective_user.id == ADMIN_ID:
-        context.user_data["awaiting_broadcast"] = False
-        context.user_data["pending_text"] = update.message.text
-
-        await update.message.reply_text(
-            f"🔒 Подтверди отправку:\n\n{update.message.text}",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Отправить", callback_data="confirm_broadcast")],
-                [InlineKeyboardButton("❌ Отмена", callback_data="cancel_broadcast")]
-            ])
-        )
-
-# Подтверждение / отмена
-async def handle_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    if query.data == "confirm_broadcast":
-        text = context.user_data.get("pending_text", "")
-        try:
-            result = await db.from_("users").select("chat_id").execute()
-            users = result.data
-            count = 0
-
-            async def send_message(chat_id):
-                nonlocal count
-                try:
-                    await context.bot.send_message(chat_id=chat_id, text=text)
-                    count += 1
-                except Exception as e:
-                    print(f"❌ Не удалось отправить сообщение {chat_id}: {e}")
-
-            tasks = [send_message(user["chat_id"]) for user in users]
-            
-            # Ограничим до 30 сообщений в секунду
-            for i in range(0, len(tasks), 30):
-                await asyncio.gather(*tasks[i:i+30])
-                await asyncio.sleep(1)
-
-            await query.message.reply_text(f"✅ Рассылка отправлена {count} пользователям.")
-        except Exception as e:
-            await query.message.reply_text(f"Ошибка при рассылке: {e}")
-        finally:
-            context.user_data["pending_text"] = None
-
-    elif query.data == "cancel_broadcast":
-        context.user_data["pending_text"] = None
-        await query.message.reply_text("❌ Рассылка отменена.")
-
-    elif query.data == "cancel_direct":
-        context.user_data["awaiting_direct"] = False
-        context.user_data["pending_direct"] = None
-        await query.message.reply_text("❌ Отправка по chat_id отменена.")
-
-async def forward_to_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    msg = update.message.text
-
-    message = (
-        f"📩 <b>Новое сообщение от пользователя</b>\n"
-        f"<b>ID:</b> <code>{user.id}</code>\n"
-        f"<b>Username:</b> @{user.username or '—'}\n"
-        f"<b>Имя:</b> {user.full_name}\n\n"
-        f"{msg}"
-    )
-
-    await context.bot.send_message(
-        chat_id=ADMIN_ID,
-        text=message,
-        parse_mode="HTML"
-    )
-
-    await update.message.reply_text("✅ Ваше сообщение получено. Спасибо!")
-
-async def handle_meet_response(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    data = query.data
-    from_id = data.split("_")[1]
-
-    if data.startswith("agree_"):
-        try:
-            initiator = await context.bot.get_chat(int(from_id))
-            await query.message.reply_text(
-                f"✅ Вы согласились! Вот ссылка: [@{initiator.username}](https://t.me/{initiator.username})",
-                parse_mode="Markdown"
-            )
-        except Exception as e:
-            print("Ошибка при получении username инициатора:", e)
-            await query.message.reply_text(
-                f"✅ Вы согласились! Вот ссылка: [Профиль](https://t.me/user?id={from_id})",
-                parse_mode="Markdown"
-            )
-        try:
-            await context.bot.send_message(
-                chat_id=from_id,
-                text=f"✅ {query.from_user.first_name} тоже хочет встретиться с тобой!\n[Открыть профиль](https://t.me/{query.from_user.username})",
-                parse_mode="Markdown"
-            )
-
-            ADMIN_ID = 987664835  # твой Telegram ID
-
-            try:
-                initiator = await context.bot.get_chat(int(from_id))
-                responder = query.from_user
-
-                initiator_name = f"@{initiator.username}" if initiator.username else f"id {from_id}"
-                responder_name = f"@{responder.username}" if responder.username else f"id {responder.id}"
-
-                await context.bot.send_message(
-                    chat_id=ADMIN_ID,
-                    text=f"👥 {responder_name} и {initiator_name} согласились встретиться!"
-                )
-            except Exception as e:
-                print("Ошибка при отправке уведомления админу:", e)
-                
-        except Exception as e:
-            print("Ошибка при уведомлении отправителя:", e)
-
-    elif data.startswith("decline_"):
-        await query.message.reply_text("❌ Вы отклонили предложение.")
-        await query.message.reply_text(
-            "ℹ️ После отказа ты больше не отображаешься среди активных пользователей. Чтобы снова появиться в списке, нажми «Гулять» в приложении."
-        )
-        
-        # --> Уведомляем инициатора об отказе
-        try:
-            await context.bot.send_message(
-                chat_id=from_id,
-                text="❌ Ваше предложение о встрече было отклонено."
-            )
-        except Exception as e:
-            print(f"Ошибка при уведомлении об отказе: {e}")
-        
-        # --> Статус переводим в offline
-        try:
-            await httpx.post(
-                "https://gulyai-backend-production.up.railway.app/api/set-offline",
-                json={"chat_id": query.from_user.id}
-            )
-        except Exception as e:
-            print(f"Ошибка при обновлении статуса через backend: {e}")
-        
-# Инициализация
-bot_app = ApplicationBuilder().token(TOKEN).build()
-# Заменяем всё, что после добавления всех handlers:
-
-bot_app = ApplicationBuilder().token(TOKEN).build()
-bot_app.add_handler(CommandHandler("start", start))
-bot_app.add_handler(CommandHandler("form", form))
-bot_app.add_handler(CommandHandler("admin", admin_panel))
-bot_app.add_handler(CallbackQueryHandler(handle_continue_warning, pattern="^continue_warning$"))
-bot_app.add_handler(CallbackQueryHandler(handle_admin_actions, pattern="^admin_"))
-bot_app.add_handler(CallbackQueryHandler(handle_confirmation, pattern="^(confirm|cancel)_broadcast$"))
-bot_app.add_handler(CallbackQueryHandler(handle_meet_response, pattern="^(agree_|decline_)"))
-bot_app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_webapp))
-bot_app.add_handler(MessageHandler(filters.TEXT & filters.User(ADMIN_ID), handle_text_message))
-bot_app.add_handler(MessageHandler(filters.TEXT & filters.User(ADMIN_ID), handle_text_message))
-bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.User(ADMIN_ID), forward_to_admin))
-
-print("🤖 Бот запущен!")
-
-# FastAPI сервер
-app = FastAPI()
-
-@app.on_event("startup")
-async def startup_event():
-    await bot_app.initialize()
-    print("✅ Bot initialized")
-
-@app.post(f"/webhook/{TOKEN}")
-async def webhook_handler(request: Request):
+async def confirm_admin(update,context):
+    q=update.callback_query;await q.answer()
+    if not admin(update):return
+    if q.data!="confirm_broadcast":
+        context.user_data.clear();await q.message.reply_text("Отменено.");return
+    text=context.user_data.pop("pending_broadcast",None)
+    if not text:
+        await q.message.reply_text("Нет ожидающей рассылки.");return
+    try: await q.edit_message_reply_markup(reply_markup=None)
+    except Exception: pass
     try:
-        data = await request.json()
-        update = Update.de_json(data, bot_app.bot)
-        asyncio.create_task(bot_app.process_update(update))  # запускаем в фоне
-        print(f"✅ Принято обновление: {data}")
-        return {"ok": True}  # сразу ответить Telegram
-    except Exception as e:
-        print(f"❌ Ошибка обработки webhook: {e}")
-        return {"ok": False, "error": str(e)}
+        ids=await profile_ids();sent=0
+        for uid in ids:
+            try:await context.bot.send_message(chat_id=int(uid),text=text);sent+=1
+            except Exception:pass
+            await asyncio.sleep(.05)
+        await q.message.reply_text(f"✅ Доставлено: {sent} из {len(ids)}.")
+    except Exception:await q.message.reply_text("Не удалось получить список пользователей.")
 
-# Чтобы Railway нашёл приложение
-fastapi_app = app
+async def support(update,context):
+    user=update.effective_user
+    text=update.message.text or ""
+    header=f"Запрос Gulyai\nID: {user.id}\nПользователь: {user.full_name.replace(chr(10),chr(32))}\n\n"
+    try:
+        await context.bot.send_message(chat_id=ADMIN_ID,text=header+text[:max(0,4000-len(header))])
+        await update.message.reply_text("Сообщение передано администратору. Ответ придёт сюда. 💬")
+    except Exception:await update.message.reply_text("Не удалось передать сообщение. Попробуй позже.")
+
+def contact_button(user):
+    if user.username:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("Открыть чат",url=f"https://t.me/{user.username}")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("Открыть профиль",url=f"tg://user?id={user.id}")]])
+
+# ponytail: dedup in memory and remove buttons; durable invitation records require separate DB migration.
+processed={}
+async def meet_response(update,context):
+    q=update.callback_query
+    try:
+        action,packet=q.data.split(":",1)
+        sender=verify_invite(packet,q.from_user.id,TOKEN)
+    except (ValueError,TypeError):
+        await q.answer("Приглашение истекло или недействительно.",show_alert=True);return
+    if action not in ("a","d") or not q.message or q.message.chat.type!="private":
+        await q.answer("Недействительное приглашение.",show_alert=True);return
+    now=time.monotonic()
+    for k,v in list(processed.items()):
+        if now-v>3700:processed.pop(k,None)
+    if packet in processed:
+        await q.answer("Ты уже ответил(-а).");return
+    processed[packet]=now
+    await q.answer()
+    try:
+        if action=="a":
+            initiator=await context.bot.get_chat(sender)
+            responder=q.from_user
+            if not initiator.username or not responder.username:
+                await q.message.reply_text("Для обмена контактами обоим нужно указать имя пользователя в Telegram.")
+                processed.pop(packet,None);return
+            await context.bot.send_message(chat_id=sender,text=f"✅ Твоё приглашение принято! Договорись о встрече: https://t.me/{responder.username}",reply_markup=contact_button(responder))
+            await q.message.reply_text(f"✅ Ты согласился(-ась)! Напиши человеку: https://t.me/{initiator.username}",reply_markup=contact_button(initiator))
+            event("invitation_accepted",sender)
+            try:await context.bot.send_message(chat_id=ADMIN_ID,text=f"🤝 @{initiator.username} и @{responder.username} согласились встретиться!")
+            except Exception:pass
+        else:
+            await context.bot.send_message(chat_id=sender,text="Человек сейчас не может встретиться. Найди другую компанию в Gulyai.")
+            await q.message.reply_text("Ты отклонил(-а) приглашение. Твой статус прогулки не изменился.")
+            event("invitation_declined",sender)
+        try:await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:pass
+    except Exception:
+        # Avoid claiming success if Telegram rejected a delivery.
+        log.warning("Ошибка обработки приглашения")
+        await q.message.reply_text("Не удалось завершить действие. Обратись в поддержку.")
+
+async def old_invite(update,context):
+    await update.callback_query.answer("Это старое приглашение. Создай новое в Gulyai.",show_alert=True)
+
+def create_bot():
+    app=ApplicationBuilder().token(TOKEN).build()
+    app.add_handler(CommandHandler("start",start))
+    app.add_handler(CommandHandler("form",form))
+    app.add_handler(CommandHandler("admin",admin_panel))
+    app.add_handler(CallbackQueryHandler(continue_warning,pattern="^continue_warning$"))
+    app.add_handler(CallbackQueryHandler(admin_action,pattern="^admin_"))
+    app.add_handler(CallbackQueryHandler(confirm_admin,pattern="^(confirm_broadcast|cancel_broadcast|cancel_direct)$"))
+    app.add_handler(CallbackQueryHandler(meet_response,pattern="^[ad]:"))
+    app.add_handler(CallbackQueryHandler(old_invite,pattern="^(agree_|decline_)"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(ADMIN_ID),admin_text))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.User(ADMIN_ID) & filters.ChatType.PRIVATE,support))
+    return app
+
+@asynccontextmanager
+async def lifespan(app):
+    global bot_app
+    if TOKEN and os.getenv("RUN_ENV","production")=="production":
+        bot_app=create_bot()
+        await bot_app.initialize()
+    try:yield
+    finally:
+        if bot_app:await bot_app.shutdown()
+
+app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+fastapi_app=app
+@app.get("/")
+@app.get("/health")
+def health():return {"ok":True,"service":"gulyai-bot","initialized":bot_app is not None}
+
+@app.post("/webhook/{webhook_token}")
+async def webhook(webhook_token:str,request:Request,tasks:BackgroundTasks):
+    if not TOKEN or not hmac.compare_digest(webhook_token,TOKEN):raise HTTPException(404,"Not found")
+    secret=os.getenv("TELEGRAM_WEBHOOK_SECRET")
+    if secret and not hmac.compare_digest(secret,request.headers.get("X-Telegram-Bot-Api-Secret-Token","")):raise HTTPException(403,"Forbidden")
+    if not bot_app:raise HTTPException(503,"Bot unavailable")
+    data=await request.json()
+    update=Update.de_json(data,bot_app.bot)
+    tasks.add_task(bot_app.process_update,update)
+    return {"ok":True}
