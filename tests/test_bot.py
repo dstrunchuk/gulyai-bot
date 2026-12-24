@@ -47,6 +47,22 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_other_recipient(self):
         c=context();u=query_update(3,"a:"+create_invite(1,2,bot.TOKEN))
         await bot.meet_response(u,c);c.bot.send_message.assert_not_called()
+    async def test_stats_and_audience(self):
+        original=bot.profile_stats
+        bot.profile_stats=AsyncMock(return_value=(282,281,1,1))
+        try:
+            c=context();u=query_update(bot.ADMIN_ID,"admin_count")
+            await bot.admin_action(u,c)
+            text=u.callback_query.message.reply_text.call_args.args[0]
+            self.assertIn("Создано анкет: 282+",text)
+            self.assertIn("Всего в базе: 281",text)
+            self.assertIn("Сейчас онлайн: 1",text)
+            u=query_update(bot.ADMIN_ID,"admin_broadcast_active");await bot.admin_action(u,c)
+            self.assertTrue(c.user_data["broadcast_active"])
+            u=update(bot.ADMIN_ID,"Привет");await bot.admin_text(u,c)
+            self.assertTrue(c.user_data["broadcast_active"])
+            self.assertIn("действующим анкетам",u.message.reply_text.call_args.args[0])
+        finally:bot.profile_stats=original
     async def test_direct(self):
         c=context();u=update(bot.ADMIN_ID,"2::Привет!")
         c.user_data["mode"]="direct";await bot.admin_text(u,c)

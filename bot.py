@@ -57,38 +57,70 @@ async def continue_warning(update,context):
     q=update.callback_query;await q.answer()
     await q.message.reply_text("Гуляй в людных местах и делись контактом только по взаимному согласию.",reply_markup=open_app())
 
-async def profile_ids():
-    """Page through existing Supabase users; credentials stay on Railway."""
-    url=os.environ["SUPABASE_URL"].rstrip("/")+"/rest/v1/users"
+def db_access():
+    url=os.environ["SUPABASE_URL"].rstrip("/")+"/rest/v1/"
     key=os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.environ["SUPABASE_ANON_KEY"]
-    ids=[]
-    cutoff=datetime.now(timezone.utc)-timedelta(days=30)
-    active=f"(created_at.gte.{cutoff.isoformat()},last_online_date.gte.{cutoff.date().isoformat()})"
-    async with httpx.AsyncClient(headers={"apikey":key,"Authorization":"Bearer "+key},timeout=20) as client:
+    return url,{"apikey":key,"Authorization":"Bearer "+key}
+
+def filters_for(active=False,online=False):
+    params={}
+    if active or online:
+        cutoff=datetime.now(timezone.utc)-timedelta(days=30)
+        params["or"]=f"(created_at.gte.{cutoff.isoformat()},last_online_date.gte.{cutoff.date().isoformat()})"
+    if online:
+        params.update(status="eq.online",online_until=f"gt.{int(time.time()*1000)}")
+    return params
+
+async def profile_ids(active=False):
+    """Explicit admin-selected audience; never include IDs that have been deleted."""
+    url,headers=db_access();ids=[]
+    async with httpx.AsyncClient(headers=headers,timeout=20) as client:
         for offset in range(0,100000,500):
-            res=await client.get(url,params={"select":"chat_id","or":active,"order":"chat_id.asc","offset":offset,"limit":500})
-            res.raise_for_status()
-            rows=res.json()
+            res=await client.get(url+"users",params={"select":"chat_id","order":"chat_id.asc","offset":offset,"limit":500,**filters_for(active)})
+            res.raise_for_status();rows=res.json()
             ids.extend(str(row["chat_id"]) for row in rows)
             if len(rows)<500:break
     return list(dict.fromkeys(ids))
+
+async def profile_stats():
+    url,headers=db_access()
+    async with httpx.AsyncClient(headers=headers,timeout=20) as client:
+        async def count(active=False,online=False):
+            res=await client.get(url+"users",params={"select":"chat_id","limit":1,**filters_for(active,online)},headers={"Prefer":"count=exact"})
+            res.raise_for_status()
+            return int(res.headers["Content-Range"].rsplit("/",1)[-1])
+        total,active,online=await asyncio.gather(count(),count(True),count(True,True))
+        historical=None
+        try:
+            res=await client.get(url+"gulyai_metrics",params={"select":"value","name":"eq.profiles_created_min","limit":1})
+            res.raise_for_status();rows=res.json()
+            if rows:historical=int(rows[0]["value"])
+        except Exception:pass
+        return historical,total,active,online
 
 async def admin_panel(update,context):
     if not admin(update):return
     context.user_data.clear()
     await update.message.reply_text("⚙️ Админка Gulyai",reply_markup=InlineKeyboardMarkup([
-        [InlineKeyboardButton("Рассылка",callback_data="admin_broadcast"),InlineKeyboardButton("Анкеты",callback_data="admin_count")],
+        [InlineKeyboardButton("📊 Анкеты",callback_data="admin_count")],
+        [InlineKeyboardButton("Рассылка всем",callback_data="admin_broadcast"),InlineKeyboardButton("Только действующим",callback_data="admin_broadcast_active")],
         [InlineKeyboardButton("Сообщение по ID",callback_data="admin_direct")]]))
 
 async def admin_action(update,context):
     q=update.callback_query;await q.answer()
     if not admin(update):return
     if q.data=="admin_count":
-        try: await q.message.reply_text(f"Действующих анкет: {len(await profile_ids())}")
+        try:
+            history,total,active,online=await profile_stats()
+            hist=f"{history}+" if history is not None else "нет счётчика"
+            await q.message.reply_text(f"📊 Gulyai\n\nСоздано анкет: {hist}\nВсего в базе: {total}\nДействующих: {active}\nСейчас онлайн: {online}")
         except Exception: await q.message.reply_text("Не удалось получить статистику.")
-    elif q.data=="admin_broadcast":
+    elif q.data in ("admin_broadcast","admin_broadcast_active"):
         context.user_data.clear();context.user_data["mode"]="broadcast"
-        await q.message.reply_text("Напиши текст рассылки. Перед отправкой покажу подтверждение.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена",callback_data="cancel_broadcast")]]))
+        active=q.data=="admin_broadcast_active"
+        context.user_data["broadcast_active"]=active
+        audience="действующим анкетам" if active else "всем существующим анкетам"
+        await q.message.reply_text(f"Рассылка {audience}. Напиши текст. Перед отправкой покажу подтверждение.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена",callback_data="cancel_broadcast")]]))
     elif q.data=="admin_direct":
         context.user_data.clear();context.user_data["mode"]="direct"
         await q.message.reply_text("Напиши ID::сообщение. Либо ответь на пересланное сообщение пользователя.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отмена",callback_data="cancel_direct")]]))
@@ -121,8 +153,10 @@ async def admin_text(update,context):
     elif mode=="broadcast":
         if len(text)>3900:
             await msg.reply_text("Сократи текст рассылки.");return
-        context.user_data.clear();context.user_data["pending_broadcast"]=text
-        await msg.reply_text("Подтверди рассылку всем пользователям:\n\n"+text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отправить",callback_data="confirm_broadcast"),InlineKeyboardButton("Отмена",callback_data="cancel_broadcast")]]))
+        active=context.user_data.get("broadcast_active",False)
+        context.user_data.clear();context.user_data["pending_broadcast"]=text;context.user_data["broadcast_active"]=active
+        audience="действующим анкетам" if active else "всем существующим анкетам"
+        await msg.reply_text(f"Подтверди рассылку {audience}:\n\n"+text,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Отправить",callback_data="confirm_broadcast"),InlineKeyboardButton("Отмена",callback_data="cancel_broadcast")]]))
 
 async def confirm_admin(update,context):
     q=update.callback_query;await q.answer()
@@ -130,12 +164,13 @@ async def confirm_admin(update,context):
     if q.data!="confirm_broadcast":
         context.user_data.clear();await q.message.reply_text("Отменено.");return
     text=context.user_data.pop("pending_broadcast",None)
+    active=context.user_data.pop("broadcast_active",False)
     if not text:
         await q.message.reply_text("Нет ожидающей рассылки.");return
     try: await q.edit_message_reply_markup(reply_markup=None)
     except Exception: pass
     try:
-        ids=await profile_ids();sent=0
+        ids=await profile_ids(active);sent=0
         for uid in ids:
             try:await context.bot.send_message(chat_id=int(uid),text=text);sent+=1
             except Exception:pass
