@@ -24,6 +24,9 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.original_exchange=bot.can_exchange;bot.can_exchange=AsyncMock(return_value=True)
     async def asyncTearDown(self):
         bot.can_exchange=self.original_exchange
+    async def test_start_shortcut_tip(self):
+        u=update(2);await bot.start(u,context())
+        self.assertIn("главный экран",u.message.reply_text.call_args.args[0])
     async def test_support_reply(self):
         c=context();u=update(2,"Помогите")
         await bot.support(u,c)
